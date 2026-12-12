@@ -15,7 +15,7 @@ import {
   enableIndexedDbPersistence
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 
-// Your web app's Firebase configuration
+// Configuração do seu projeto Firebase
 const firebaseConfig = {
   apiKey: "AIzaSyAHVs8rdMF9E2Q9Ar3RFN3UWGBE0f-Korc",
   authDomain: "controle-gastos-b7a19.firebaseapp.com",
@@ -29,6 +29,7 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 
+// Habilita cache offline nativo no navegador/celular
 enableIndexedDbPersistence(db).catch(() => {});
 
 const BASE_TEMPLATE = {
@@ -83,11 +84,11 @@ const BASE_TEMPLATE = {
   ]
 };
 
-const STORAGE_KEY = "budget_app_v2";
+let currentUser = null;
+let unsubscribeMonths = null;
 let donutChart = null;
 let barChart = null;
 
-// --- Utilitários de Data e Moeda ---
 function getTodayYM() {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
@@ -115,37 +116,31 @@ function formatBRL(val) {
   return Number(val || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
 
-// --- Estado & Persistência ---
-function loadStore() {
-  const saved = localStorage.getItem(STORAGE_KEY);
-  if (saved) return JSON.parse(saved);
-
-  const initialYM = getTodayYM();
-  const prevYM = offsetYM(initialYM, -1);
-  const prevData = structuredClone(BASE_TEMPLATE);
-  prevData.categories[0].items[1].actual = 380;
-  prevData.categories[1].items[0].actual = 540;
-
-  const initialStore = {
-    activeMonth: initialYM,
-    months: {
-      [prevYM]: prevData,
-      [initialYM]: structuredClone(BASE_TEMPLATE)
-    }
-  };
-
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(initialStore));
-  return initialStore;
-}
-
-let store = loadStore();
-
-function saveStore() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
-}
+const store = {
+  activeMonth: getTodayYM(),
+  months: {}
+};
 
 function getCurrentData() {
+  if (!store.months[store.activeMonth]) {
+    store.months[store.activeMonth] = structuredClone(BASE_TEMPLATE);
+  }
   return store.months[store.activeMonth];
+}
+
+// Salva o mês alterado no Firestore
+async function saveMonthToCloud(ym) {
+  if (!currentUser) return;
+  const statusEl = document.getElementById("syncStatus");
+  if (statusEl) statusEl.textContent = "⏳ Salvando...";
+  try {
+    const ref = doc(db, "users", currentUser.uid, "months", ym);
+    await setDoc(ref, store.months[ym]);
+    if (statusEl) statusEl.textContent = "☁️ Sincronizado";
+  } catch (err) {
+    console.error("Erro ao salvar no Firestore:", err);
+    if (statusEl) statusEl.textContent = "⚠️ Offline (salvo local)";
+  }
 }
 
 function getMonthTotalSpent(monthData) {
@@ -156,40 +151,43 @@ function getMonthTotalSpent(monthData) {
   );
 }
 
-// --- Ações de Negócio ---
-function changeMonth(delta) {
+// --- Ações ---
+async function changeMonth(delta) {
   const targetYM = offsetYM(store.activeMonth, delta);
 
   if (!store.months[targetYM]) {
     const clone = structuredClone(getCurrentData());
     clone.categories.forEach(c => c.items.forEach(i => (i.actual = 0)));
     store.months[targetYM] = clone;
+    store.activeMonth = targetYM;
+    refreshAll();
+    await saveMonthToCloud(targetYM);
+    return;
   }
 
   store.activeMonth = targetYM;
-  saveStore();
   refreshAll();
 }
 
 function adjustValue(catIdx, itemIdx, delta) {
   const item = getCurrentData().categories[catIdx].items[itemIdx];
   item.actual = Math.max(0, Number(item.actual || 0) + delta);
-  saveStore();
   refreshAll();
+  saveMonthToCloud(store.activeMonth);
 }
 
 function setExactValue(catIdx, itemIdx, val) {
   const item = getCurrentData().categories[catIdx].items[itemIdx];
   item.actual = Math.max(0, Number(val || 0));
-  saveStore();
   refreshAll();
+  saveMonthToCloud(store.activeMonth);
 }
 
 function deleteItem(catIdx, itemIdx) {
   if (!confirm("Remover este lançamento?")) return;
   getCurrentData().categories[catIdx].items.splice(itemIdx, 1);
-  saveStore();
   refreshAll();
+  saveMonthToCloud(store.activeMonth);
 }
 
 function addItem() {
@@ -204,27 +202,22 @@ function addItem() {
   }
 
   const cat = getCurrentData().categories.find(c => c.key === catKey);
-  cat.items.push({
-    id: "custom_" + Date.now(),
-    label,
-    planned,
-    actual
-  });
+  cat.items.push({ id: "custom_" + Date.now(), label, planned, actual });
 
   document.getElementById("newLabel").value = "";
   document.getElementById("newPlanned").value = "";
   document.getElementById("newActual").value = "";
 
-  saveStore();
   refreshAll();
+  saveMonthToCloud(store.activeMonth);
   switchTab("gastos");
 }
 
 function resetCurrentMonth() {
   if (!confirm(`Restaurar os valores padrão apenas de ${formatYMTitle(store.activeMonth)}?`)) return;
   store.months[store.activeMonth] = structuredClone(BASE_TEMPLATE);
-  saveStore();
   refreshAll();
+  saveMonthToCloud(store.activeMonth);
 }
 
 function exportAllCSV() {
@@ -248,7 +241,7 @@ function exportAllCSV() {
   URL.revokeObjectURL(url);
 }
 
-// --- Renderização de Interface ---
+// --- Renderização ---
 function updateHeader() {
   const data = getCurrentData();
   document.getElementById("currentMonthLabel").textContent = formatYMTitle(store.activeMonth);
@@ -367,7 +360,6 @@ function renderSummary() {
   const currentData = getCurrentData();
   const sortedKeys = Object.keys(store.months).sort().slice(-6);
 
-  // 1. Gráfico de Barras (Evolução Mensal)
   const histLabels = sortedKeys.map(formatYMShort);
   const histIncome = sortedKeys.map(k => store.months[k].income);
   const histSpent = sortedKeys.map(k => getMonthTotalSpent(store.months[k]));
@@ -391,7 +383,6 @@ function renderSummary() {
     }
   });
 
-  // 2. Tabela Comparativa por Categoria
   const prevYM = offsetYM(store.activeMonth, -1);
   const prevData = store.months[prevYM];
   const compEl = document.getElementById("comparisonTable");
@@ -428,7 +419,6 @@ function renderSummary() {
     compEl.appendChild(row);
   });
 
-  // 3. Gráfico de Rosca
   const labels = currentData.categories.map(c => c.label);
   const data = currentData.categories.map(c => c.items.reduce((a, i) => a + Number(i.actual || 0), 0));
   const colors = currentData.categories.map(c => c.color);
@@ -449,7 +439,6 @@ function renderSummary() {
     }
   });
 
-  // 4. Diagnóstico
   const alertsEl = document.getElementById("alertsContainer");
   alertsEl.innerHTML = "";
   const moradiaTotal = currentData.categories[0].items.reduce((a, b) => a + b.actual, 0);
@@ -491,8 +480,75 @@ function refreshAll() {
   }
 }
 
-// --- Delegação de Eventos (Sem JS Inline no HTML) ---
+// --- Autenticação & Listener em Tempo Real ---
+onAuthStateChanged(auth, async user => {
+  currentUser = user;
+  const authScreen = document.getElementById("authScreen");
+  const appShell = document.getElementById("appShell");
+
+  if (!user) {
+    if (unsubscribeMonths) unsubscribeMonths();
+    store.months = {};
+    authScreen.classList.remove("hidden");
+    appShell.classList.add("hidden");
+    return;
+  }
+
+  authScreen.classList.add("hidden");
+  appShell.classList.remove("hidden");
+
+  const monthsCol = collection(db, "users", user.uid, "months");
+  unsubscribeMonths = onSnapshot(monthsCol, async snapshot => {
+    if (snapshot.empty) {
+      const ym = getTodayYM();
+      store.activeMonth = ym;
+      store.months[ym] = structuredClone(BASE_TEMPLATE);
+      await saveMonthToCloud(ym);
+      return;
+    }
+
+    snapshot.forEach(docSnap => {
+      store.months[docSnap.id] = docSnap.data();
+    });
+
+    if (!store.months[store.activeMonth]) {
+      const keys = Object.keys(store.months).sort();
+      store.activeMonth = keys[keys.length - 1];
+    }
+
+    refreshAll();
+  });
+});
+
+// --- Eventos de Interface ---
 document.addEventListener("DOMContentLoaded", () => {
+  const showAuthError = msg => {
+    const el = document.getElementById("authError");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  };
+
+  document.getElementById("loginBtn").addEventListener("click", async () => {
+    const email = document.getElementById("authEmail").value.trim();
+    const pass = document.getElementById("authPassword").value;
+    try {
+      await signInWithEmailAndPassword(auth, email, pass);
+    } catch (err) {
+      showAuthError("E-mail ou senha inválidos.");
+    }
+  });
+
+  document.getElementById("registerBtn").addEventListener("click", async () => {
+    const email = document.getElementById("authEmail").value.trim();
+    const pass = document.getElementById("authPassword").value;
+    try {
+      await createUserWithEmailAndPassword(auth, email, pass);
+    } catch (err) {
+      showAuthError("Erro ao criar conta (verifique o e-mail e use mín. 6 caracteres).");
+    }
+  });
+
+  document.getElementById("logoutBtn").addEventListener("click", () => signOut(auth));
   document.getElementById("prevMonthBtn").addEventListener("click", () => changeMonth(-1));
   document.getElementById("nextMonthBtn").addEventListener("click", () => changeMonth(1));
   document.getElementById("resetMonthBtn").addEventListener("click", resetCurrentMonth);
@@ -501,8 +557,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("incomeInput").addEventListener("change", e => {
     getCurrentData().income = Math.max(0, Number(e.target.value || 0));
-    saveStore();
     refreshAll();
+    saveMonthToCloud(store.activeMonth);
   });
 
   document.querySelectorAll(".nav-btn").forEach(btn => {
@@ -527,6 +583,4 @@ document.addEventListener("DOMContentLoaded", () => {
       setExactValue(Number(e.target.dataset.cat), Number(e.target.dataset.item), e.target.value);
     }
   });
-
-  refreshAll();
 });
